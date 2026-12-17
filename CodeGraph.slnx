@@ -1,0 +1,6 @@
+<Solution>
+  <Project Path="CodeGraph.Extractor/CodeGraph.Extractor.csproj" />
+  <Project Path="CodeGraph.McpServer/CodeGraph.McpServer.csproj" />
+  <Project Path="CodeGraph.Shared/CodeGraph.Shared.csproj" />
+  <Project Path="CodeGraph.Tests/CodeGraph.Tests.csproj" />
+</Solution>

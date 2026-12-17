@@ -1,0 +1,32 @@
+Set up CodeGraph on this machine. Use only the unzipped CodeGraph folder I was given (CodeGraph.exe plus the files next to it). Do not clone the CodeGraph source repo. Do not republish. Keep BuildHost-netcore and BuildHost-net472 beside CodeGraph.exe.
+
+I will type only:
+1. One SQL Server connection string. It must include Initial Catalog. That is the only secret.
+2. One short product id (letters/digits/hyphens), for example shop.
+3. The C# solutions to index: full paths to each .sln file. I may give folders; find the .sln inside. Do not ask me to index SQL/database projects.
+
+For each .sln, pick a short source id from the file or folder name (lowercase, hyphens). Tell me the mapping before you run --full. If two solutions collide, ask me once.
+
+Prerequisites (install only if missing; stop if I decline):
+- Windows x64
+- SQL Server reachable with that login (login must be able to create the catalog or use an existing empty one)
+- .NET SDK on PATH (dotnet restore)
+- Visual Studio 2022+ or Build Tools with MSBuild (SDK-style solutions fail without it)
+
+Then, from the folder that contains CodeGraph.exe, in order:
+1. CodeGraph.exe --setup --connection "<my connection>" --product "<product id>"
+2. For each .sln: dotnet restore "<sln path>"
+3. For each .sln: CodeGraph.exe --full --connection "<my connection>" --product "<product id>" --source "<source id>" --solution "<sln path>"
+
+--setup creates the database if needed, applies schema, and writes appsettings.Local.json next to the exe (connection + product id only). Do not commit that file.
+
+Register one Cursor MCP server for the whole product (not one per solution):
+- Name: "<product id>-codegraph"
+- command: full path to CodeGraph.exe
+- args: []
+- env: CODEGRAPH_CodeGraph__ProductId = "<product id>"
+Write this into the user MCP config (Windows: %USERPROFILE%\.cursor\mcp.json). Reload MCP servers when done. Do not leave a leftover codegraphgraph entry that still uses dotnet run.
+
+When I say the code changed, run --diff with the same --connection --product --source --solution for each source. Do not run --full unless I ask.
+
+After setup, search with CodeGraph MCP first (find_method, get_feature_stack, get_callers, get_callees, get_method_detail). Do not grep the product for call flow unless CodeGraph returns empty.

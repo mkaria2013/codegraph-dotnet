@@ -1,0 +1,8 @@
+bin/
+obj/
+.vs/
+publish/
+logs/
+appsettings.Local.json
+**/CodeGraphEmbeddedKey.cs
+*.user
