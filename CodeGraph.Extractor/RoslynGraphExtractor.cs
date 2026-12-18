@@ -34,7 +34,17 @@ internal sealed record ExtractionResult
 
 internal sealed record PendingProcedureCall(string MethodId, ProcedureCall Call);
 
-internal sealed class RoslynGraphExtractor
+internal sealed record GenericCallSite(string CallerId, IMethodSymbol Target);
+
+/// <summary>Calls into generic types and name templates of open generic members. Used to build closed generic nodes.</summary>
+internal sealed class GenericCallState
+{
+    public List<PendingProcedureCall> Pending { get; } = [];
+
+    public List<GenericCallSite> Sites { get; } = [];
+}
+
+internal sealed partial class RoslynGraphExtractor
 (
     IOptions<CodeGraphOptions> options,
     ILogger<RoslynGraphExtractor> logger
@@ -57,16 +67,11 @@ internal sealed class RoslynGraphExtractor
     private EfModel _efModel = new();
     private SqlCatalog _sqlCatalog = SqlCatalog.Empty;
     private ProcedureCallContext _procContext = new();
-    private List<PendingProcedureCall> _pendingCalls = [];
+    private GenericCallState _generic = new();
 
     public async Task<ExtractionResult> ExtractAsync(CancellationToken cancellationToken)
     {
-        List<CodeNode> nodes = [];
-        List<CodeEdge> edges = [];
         List<string> failures = [];
-        List<WebLinkHint> webHints = [];
-        Dictionary<string, IMethodSymbol> symbolsById = new(StringComparer.Ordinal);
-        RoleCensus census = new();
         const bool discoverLayers = true;
 
         IReadOnlyList<(string Name, string Path)> listedProjects = [];
@@ -166,7 +171,7 @@ internal sealed class RoslynGraphExtractor
 
         _sqlCatalog = SqlCatalog.Scan(Path.GetDirectoryName(Path.GetFullPath(_options.SolutionPath)) ?? string.Empty);
         _procContext = new ProcedureCallContext();
-        _pendingCalls = [];
+        _generic = new GenericCallState();
         _logger.LogInformation
         (
             "SQL scripts: {Files} files, {Procedures} procedures, {Tables} tables.",
@@ -174,6 +179,36 @@ internal sealed class RoslynGraphExtractor
             _sqlCatalog.Procedures.Count,
             _sqlCatalog.Tables.Count
         );
+
+        return await ExtractCoreAsync(solution, classicWorkspace, loadSummary, cancellationToken);
+    }
+
+    /// <summary>
+    /// Extracts a solution that is already loaded. Tests use it with an in-memory workspace.
+    /// </summary>
+    internal async Task<ExtractionResult> ExtractLoadedAsync(Solution solution, SqlCatalog? catalog, CancellationToken cancellationToken)
+    {
+        _sqlCatalog = catalog ?? SqlCatalog.Empty;
+        _procContext = new ProcedureCallContext();
+        _generic = new GenericCallState();
+        return await ExtractCoreAsync(solution, null, new ProjectLoadSummary(0, 0, []), cancellationToken);
+    }
+
+    private async Task<ExtractionResult> ExtractCoreAsync
+    (
+        Solution solution,
+        AdhocWorkspace? classicWorkspace,
+        ProjectLoadSummary loadSummary,
+        CancellationToken cancellationToken
+    )
+    {
+        List<CodeNode> nodes = [];
+        List<CodeEdge> edges = [];
+        List<string> failures = [];
+        List<WebLinkHint> webHints = [];
+        Dictionary<string, IMethodSymbol> symbolsById = new(StringComparer.Ordinal);
+        RoleCensus census = new();
+        const bool discoverLayers = true;
         HashSet<string> solutionAssemblies = solution.Projects
             .Select(project => project.AssemblyName)
             .Where(name => !string.IsNullOrWhiteSpace(name))
@@ -283,7 +318,7 @@ internal sealed class RoslynGraphExtractor
         (List<CodeNode> tableNodes, List<CodeEdge> tableEdges) = _efModel.Build();
         nodes.AddRange(tableNodes);
         edges.AddRange(tableEdges);
-        ExpandPendingProcedureCalls(compiledLibraries, edges);
+        ApplyClosedGenerics(compiledLibraries, symbolsById, nodes, edges);
         (List<CodeNode> sqlNodes, List<CodeEdge> sqlEdges) = AddSqlProcedureGraph(tableNodes);
         nodes.AddRange(sqlNodes);
         edges.AddRange(sqlEdges);
@@ -334,7 +369,7 @@ internal sealed class RoslynGraphExtractor
         EfModel efModel,
         SqlCatalog sqlCatalog,
         ProcedureCallContext procContext,
-        List<PendingProcedureCall> pendingCalls,
+        GenericCallState generic,
         CancellationToken cancellationToken
     )
     {
@@ -431,7 +466,7 @@ internal sealed class RoslynGraphExtractor
             {
                 if (call.Name.Contains(ProcedureCallContext.MarkerChar))
                 {
-                    pendingCalls.Add(new PendingProcedureCall(methodId, call));
+                    generic.Pending.Add(new PendingProcedureCall(methodId, call));
                 }
                 else if (ProcedureEdgeTarget(call, sqlCatalog) is string procedureId)
                 {
@@ -462,6 +497,14 @@ internal sealed class RoslynGraphExtractor
 
                 CallOperationWalker walker = new(symbol, solutionAssemblies);
                 walker.Visit(operation);
+                foreach (IMethodSymbol target in walker.Targets)
+                {
+                    if (target.ContainingType is { IsGenericType: true } && IsSolutionSymbol(NormalizeTarget(target), solutionAssemblies))
+                    {
+                        generic.Sites.Add(new GenericCallSite(methodId, target));
+                    }
+                }
+
                 edges.AddRange(walker.Edges);
                 webHints.AddRange(walker.Hints);
 
@@ -934,26 +977,6 @@ internal sealed class RoslynGraphExtractor
     }
 
     /// <summary>
-    /// Fills the generic type arguments of names that were built in a generic base class, then adds the executes edges.
-    /// A name that is filled this way counts only when a .sql file defines it.
-    /// </summary>
-    private void ExpandPendingProcedureCalls(IReadOnlyList<Compilation> compilations, List<CodeEdge> edges)
-    {
-        foreach (PendingProcedureCall pending in _pendingCalls)
-        {
-            foreach (string name in ProcedureCallFinder.Expand(pending.Call.Name, _procContext, compilations))
-            {
-                if (ProcedureEdgeTarget(new ProcedureCall(name, false), _sqlCatalog) is string target)
-                {
-                    edges.Add(new CodeEdge(pending.MethodId, target, "executes"));
-                }
-            }
-        }
-
-        _pendingCalls = [];
-    }
-
-    /// <summary>
     /// Makes one Procedure node for every procedure in the .sql files, and reads and writes edges to Table nodes.
     /// A table name matches an existing Table node by table name or by entity name. Otherwise a Table node is made when
     /// a script has CREATE TABLE for it.
@@ -1173,7 +1196,7 @@ internal sealed class RoslynGraphExtractor
                     _efModel,
                     _sqlCatalog,
                     _procContext,
-                    _pendingCalls,
+                    _generic,
                     cancellationToken
                 );
             }
@@ -1462,6 +1485,8 @@ internal sealed class RoslynGraphExtractor
 
         public List<WebLinkHint> Hints { get; } = [];
 
+        public List<IMethodSymbol> Targets { get; } = [];
+
         public override void VisitInvocation(IInvocationOperation operation)
         {
             Add(operation.TargetMethod);
@@ -1506,6 +1531,7 @@ internal sealed class RoslynGraphExtractor
             IMethodSymbol normalized = NormalizeTarget(target);
             if (IsSolutionSymbol(normalized, solutionAssemblies))
             {
+                Targets.Add(target);
                 Edges.Add(new CodeEdge(GetMethodId(caller), GetMethodId(normalized), "calls"));
             }
         }

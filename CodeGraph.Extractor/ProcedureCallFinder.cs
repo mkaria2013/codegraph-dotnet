@@ -507,3 +507,60 @@ public static class ProcedureCallFinder
         return result;
     }
 }
+
+/// <summary>Fills the markers of a name with the type arguments of one closed type.</summary>
+public static class ProcedureNameClosing
+{
+    /// <summary>
+    /// Replaces each marker by the name of the type argument that <paramref name="closedType"/> (or one of its base types) gives.
+    /// Returns null when a marker has no concrete type argument there.
+    /// </summary>
+    public static string? Close(string name, ProcedureCallContext context, INamedTypeSymbol closedType)
+    {
+        if (!name.Contains(ProcedureCallContext.MarkerChar))
+        {
+            return name;
+        }
+
+        string[] parts = name.Split(ProcedureCallContext.MarkerChar);
+        StringBuilder text = new();
+        for (int index = 0; index < parts.Length; index++)
+        {
+            if (index % 2 == 0)
+            {
+                text.Append(parts[index]);
+                continue;
+            }
+
+            string[] key = parts[index].Split('|');
+            if (key.Length != 2 || !context.Owners.TryGetValue(key[0], out INamedTypeSymbol? owner))
+            {
+                return null;
+            }
+
+            int position = int.Parse(key[1], System.Globalization.CultureInfo.InvariantCulture);
+            string? argument = null;
+            for (INamedTypeSymbol? current = closedType; current is not null; current = current.BaseType)
+            {
+                if (SymbolEqualityComparer.Default.Equals(current.OriginalDefinition, owner.OriginalDefinition))
+                {
+                    if (position < current.TypeArguments.Length && current.TypeArguments[position].TypeKind != TypeKind.TypeParameter)
+                    {
+                        argument = current.TypeArguments[position].Name;
+                    }
+
+                    break;
+                }
+            }
+
+            if (argument is null)
+            {
+                return null;
+            }
+
+            text.Append(argument);
+        }
+
+        return text.ToString();
+    }
+}
