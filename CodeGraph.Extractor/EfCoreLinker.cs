@@ -79,6 +79,28 @@ public sealed class EfModel
         return _attributeNames.TryGetValue(key, out string? attribute) ? attribute : set.Name;
     }
 
+    /// <summary>
+    /// Every name that points to a table: DbSet property, entity class, Table attribute name and fluent ToTable name.
+    /// </summary>
+    internal IEnumerable<(string TableId, string Alias)> Aliases()
+    {
+        foreach ((string key, EfTable set) in _sets.OrderBy(pair => pair.Key, StringComparer.Ordinal))
+        {
+            string id = TableId(TableNameOf(set.Entity) ?? set.Name);
+            yield return (id, set.Name);
+            yield return (id, set.Entity.Name);
+            if (_fluentNames.TryGetValue(key, out string? fluent))
+            {
+                yield return (id, fluent);
+            }
+
+            if (_attributeNames.TryGetValue(key, out string? attribute))
+            {
+                yield return (id, attribute);
+            }
+        }
+    }
+
     public static string TableId(string name) => "table:" + name;
 
     /// <summary>

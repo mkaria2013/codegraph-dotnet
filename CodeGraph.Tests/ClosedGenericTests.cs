@@ -86,6 +86,40 @@ public class ClosedGenericTests
                     Connection.ExecuteAsync("[dbo].[User_DeleteById]", item, commandType: CommandType.StoredProcedure);
             }
 
+            public interface IDeviceRepository : IRepository<Device, Guid> { }
+            public class DeviceRepository : Repository<Device, Guid>, IDeviceRepository
+            {
+                public override Task<Device?> GetByIdAsync(Guid id) => Task.FromResult<Device?>(null);
+            }
+
+            public class Policy { }
+            public class Folder { }
+            public abstract class SharedRepository<T, TId> : IRepository<T, TId> where T : class
+            {
+                public virtual Task<T?> GetByIdAsync(TId id) => Task.FromResult<T?>(null);
+                public virtual Task UpsertAsync(T item) => Task.CompletedTask;
+                public virtual Task DeleteAsync(T item) => Task.CompletedTask;
+            }
+            public interface IPolicyRepository : IRepository<Policy, Guid> { }
+            public interface IFolderRepository : IRepository<Folder, Guid> { }
+            public class PolicyRepository : SharedRepository<Policy, Guid>, IPolicyRepository { }
+            public class FolderRepository : SharedRepository<Folder, Guid>, IFolderRepository { }
+            public class SharedCallers
+            {
+                private readonly IPolicyRepository _policies = null!;
+                private readonly IFolderRepository _folders = null!;
+                public Task Policy(Guid id) => _policies.GetByIdAsync(id);
+                public Task Folder(Guid id) => _folders.GetByIdAsync(id);
+            }
+
+            public class UserOnlyController
+            {
+                private readonly IUserRepository _users = null!;
+                private readonly IDeviceRepository _devices = null!;
+                public Task Delete(Guid id) => _users.GetByIdAsync(id);
+                public Task Device(Guid id) => _devices.GetByIdAsync(id);
+            }
+
             public class OrganizationsController
             {
                 private readonly IOrganizationRepository _orgs = null!;
@@ -174,6 +208,43 @@ public class ClosedGenericTests
         return procedures.Distinct().Order().ToList();
     }
 
+    /// <summary>Callers of a node the way the Forge tools list them: edges into the node, and calls into interface members the node implements.</summary>
+    private static HashSet<string> Callers(ExtractionResult result, string id)
+    {
+        HashSet<string> callers = result.Edges.Where(edge => edge.CalleeId == id).Select(edge => edge.CallerId).ToHashSet(StringComparer.Ordinal);
+        foreach (CodeEdge implemented in result.Edges.Where(edge => edge.EdgeType == "implements" && edge.CallerId == id))
+        {
+            callers.UnionWith(result.Edges.Where(edge => edge.EdgeType == "calls" && edge.CalleeId == implemented.CalleeId).Select(edge => edge.CallerId));
+        }
+
+        return callers;
+    }
+
+    private static HashSet<string> CallersToDepth(ExtractionResult result, string id, int depth)
+    {
+        HashSet<string> seen = [id];
+        HashSet<string> frontier = [id];
+        for (int level = 0; level < depth; level++)
+        {
+            HashSet<string> next = [];
+            foreach (string current in frontier)
+            {
+                foreach (string caller in Callers(result, current))
+                {
+                    if (seen.Add(caller))
+                    {
+                        next.Add(caller);
+                    }
+                }
+            }
+
+            frontier = next;
+        }
+
+        seen.Remove(id);
+        return seen;
+    }
+
     private static string Id(ExtractionResult result, string contains) =>
         result.Nodes.Single(node => node.MethodId.Contains(contains, StringComparison.Ordinal)).MethodId;
 
@@ -259,5 +330,84 @@ public class ClosedGenericTests
         (ExtractionResult result, _) = Run();
 
         Assert.Equal(["db:proc:dbo.Group_DeleteById"], Footprint(result, Id(result, "OrganizationsController.RemoveGroup(")));
+    }
+
+    [Fact]
+    public void Caller_that_uses_only_the_user_repository_never_appears_under_the_organization_nodes_at_depth_1_to_3()
+    {
+        (ExtractionResult result, Dictionary<string, CodeNode> nodes) = Run();
+        string userOnly = Id(result, "UserOnlyController.Delete(");
+
+        foreach (CodeNode node in nodes.Values.Where(item => item.Role == "closed-generic" && item.MethodId.Contains("Organization, System.Guid", StringComparison.Ordinal)))
+        {
+            for (int depth = 1; depth <= 3; depth++)
+            {
+                Assert.DoesNotContain(userOnly, CallersToDepth(result, node.MethodId, depth));
+            }
+        }
+    }
+
+    [Fact]
+    public void Every_direct_caller_of_a_closed_node_has_an_edge_to_that_node_or_to_a_closed_interface_it_implements()
+    {
+        (ExtractionResult result, Dictionary<string, CodeNode> nodes) = Run();
+        foreach (CodeNode node in nodes.Values.Where(item => item.Role == "closed-generic"))
+        {
+            HashSet<string> allowed = [node.MethodId];
+            allowed.UnionWith(result.Edges.Where(edge => edge.EdgeType == "implements" && edge.CallerId == node.MethodId).Select(edge => edge.CalleeId));
+            foreach (string caller in Callers(result, node.MethodId))
+            {
+                bool direct = result.Edges.Any(edge => edge.CallerId == caller && allowed.Contains(edge.CalleeId));
+                Assert.True(direct, $"{caller} is listed as a caller of {node.MethodId} without a call to it");
+            }
+        }
+    }
+
+    [Fact]
+    public void Interface_call_is_closed_when_the_implementation_is_an_override_in_a_subclass()
+    {
+        (ExtractionResult result, Dictionary<string, CodeNode> nodes) = Run();
+        string caller = Id(result, "UserOnlyController.Device(");
+        string[] callees = result.Edges.Where(edge => edge.CallerId == caller && edge.EdgeType == "calls").Select(edge => edge.CalleeId).ToArray();
+
+        Assert.Single(callees);
+        Assert.Equal("closed-generic", nodes[callees[0]].Role);
+        Assert.DoesNotContain("<T", callees[0], StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void Closed_class_node_is_found_under_the_one_concrete_subclass()
+    {
+        (_, Dictionary<string, CodeNode> nodes) = Run();
+        CodeNode closed = nodes.Values.Single(node => node.Role == "closed-generic" && node.MethodId.Contains("Shop.Repository<Shop.Organization, System.Guid>.GetByIdAsync", StringComparison.Ordinal));
+
+        Assert.Equal("Shop.OrganizationRepository", closed.ClassName);
+        Assert.Equal("GetByIdAsync", closed.Name);
+        Assert.Contains("Shop.Repository<Shop.Organization, System.Guid>", closed.MethodId, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void Closed_interface_node_is_found_under_the_one_closed_sub_interface()
+    {
+        (_, Dictionary<string, CodeNode> nodes) = Run();
+        CodeNode closed = nodes.Values.Single(node => node.Role == "closed-generic" && node.MethodId.Contains("Shop.IRepository<Shop.Organization, System.Guid>.GetByIdAsync", StringComparison.Ordinal));
+
+        Assert.Equal("Shop.IOrganizationRepository", closed.ClassName);
+        Assert.Equal("GetByIdAsync", closed.Name);
+    }
+
+    [Fact]
+    public void Shared_generic_implementation_does_not_connect_the_callers_of_two_type_arguments()
+    {
+        (ExtractionResult result, Dictionary<string, CodeNode> nodes) = Run();
+        string folderCaller = Id(result, "SharedCallers.Folder(");
+        CodeNode policy = nodes.Values.Single(node => node.Role == "closed-generic" && node.MethodId.Contains("Shop.IRepository<Shop.Policy, System.Guid>.GetByIdAsync", StringComparison.Ordinal));
+
+        for (int depth = 1; depth <= 3; depth++)
+        {
+            Assert.DoesNotContain(folderCaller, CallersToDepth(result, policy.MethodId, depth));
+        }
+
+        Assert.Contains(Id(result, "SharedCallers.Policy("), CallersToDepth(result, policy.MethodId, 1));
     }
 }

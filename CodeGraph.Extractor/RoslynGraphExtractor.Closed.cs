@@ -69,9 +69,31 @@ internal sealed partial class RoslynGraphExtractor
             .ToHashSet(StringComparer.Ordinal);
 
         Dictionary<string, List<INamedTypeSymbol>>? implementors = null;
+        DerivedIndex? derived = null;
         Dictionary<string, string> closedIds = new(StringComparer.Ordinal);
         List<CodeNode> newNodes = [];
         List<CodeEdge> newEdges = [];
+
+        /* The one concrete class (or interface) that closes the generic type and does not redeclare the member. A caller can then find the member by that name. */
+        INamedTypeSymbol? HostOf(INamedTypeSymbol container, string member)
+        {
+            derived ??= IndexDerived(compilations);
+            if (!derived.TryGetValue(container.ToDisplayString(), out List<INamedTypeSymbol>? hosts) || hosts.Count != 1)
+            {
+                return null;
+            }
+
+            INamedTypeSymbol host = hosts[0];
+            for (INamedTypeSymbol? type = host; type is not null && !SymbolEqualityComparer.Default.Equals(type, container); type = type.BaseType)
+            {
+                if (type.GetMembers(member).Any())
+                {
+                    return null;
+                }
+            }
+
+            return host;
+        }
 
         string Closed(IMethodSymbol constructed)
         {
@@ -92,7 +114,7 @@ internal sealed partial class RoslynGraphExtractor
                     open with
                     {
                         MethodId = id,
-                        ClassName = Truncate(container.ToDisplayString(TypeFormat), 256),
+                        ClassName = Truncate((HostOf(container, constructed.Name) ?? container).ToDisplayString(TypeFormat), 256),
                         Role = ClosedRole,
                         RoutePath = null,
                         BodyHash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(id + open.BodyHash)))
@@ -174,7 +196,6 @@ internal sealed partial class RoslynGraphExtractor
                 else if (implementors.TryGetValue(key, out List<INamedTypeSymbol>? types))
                 {
                     List<string> implementations = [];
-                    bool any = false;
                     foreach (INamedTypeSymbol type in types)
                     {
                         if (type.FindImplementationForInterfaceMember(target) is not IMethodSymbol resolved)
@@ -187,16 +208,19 @@ internal sealed partial class RoslynGraphExtractor
                             && resolved.ContainingType.TypeArguments.All(argument => argument.TypeKind != TypeKind.TypeParameter);
                         if (closedResolved)
                         {
-                            any = true;
                             implementations.Add(Closed(resolved));
                         }
                         else if (nodeById.ContainsKey(resolvedOpen))
                         {
-                            implementations.Add(resolvedOpen);
+                            /* A generic implementation that is not data-access (for example an Entity Framework base class) is shared by every type argument.
+                               It gets its own closed node, so that the callers of one type argument do not show under another. */
+                            bool sharedGeneric = resolved.ContainingType.IsGenericType
+                                && resolved.ContainingType.TypeArguments.All(argument => argument.TypeKind != TypeKind.TypeParameter);
+                            implementations.Add(sharedGeneric ? Closed(resolved) : resolvedOpen);
                         }
                     }
 
-                    if (any)
+                    if (implementations.Count > 0)
                     {
                         closedIds[interfaceClosedId] = interfaceClosedId;
                         string interfaceOpenId = GetMethodId(target);
@@ -207,15 +231,14 @@ internal sealed partial class RoslynGraphExtractor
                                 openInterface with
                                 {
                                     MethodId = interfaceClosedId,
-                                    ClassName = Truncate(container.ToDisplayString(TypeFormat), 256),
+                                    ClassName = Truncate((HostOf(container, target.Name) ?? container).ToDisplayString(TypeFormat), 256),
                                     Role = ClosedRole,
                                     BodyHash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(interfaceClosedId + openInterface.BodyHash)))
                                 }
                             );
                         }
 
-                        /* "implements", not "calls": a calls edge to an interface member makes the tools list every implementation of the open member as a callee. */
-                        newEdges.Add(new CodeEdge(interfaceClosedId, interfaceOpenId, "implements"));
+                        /* No edge to the open interface member. Any edge to it makes the tools show the callers of every other type argument under this node. */
                         foreach (string implementation in implementations.Distinct(StringComparer.Ordinal))
                         {
                             newEdges.Add(new CodeEdge(implementation, interfaceClosedId, "implements"));
@@ -286,6 +309,75 @@ internal sealed partial class RoslynGraphExtractor
         return fullId.Length <= 450
             ? fullId
             : $"sha256:{Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(fullId)))}";
+    }
+
+    private sealed class DerivedIndex : Dictionary<string, List<INamedTypeSymbol>>
+    {
+        public DerivedIndex() : base(StringComparer.Ordinal) { }
+    }
+
+    /// <summary>
+    /// For each closed generic class, its concrete non-generic subclasses (any depth).
+    /// For each closed generic interface, the non-generic interfaces that extend it (any depth).
+    /// </summary>
+    private static DerivedIndex IndexDerived(IReadOnlyList<Compilation> compilations)
+    {
+        DerivedIndex result = new();
+        void Add(string key, INamedTypeSymbol type)
+        {
+            if (!result.TryGetValue(key, out List<INamedTypeSymbol>? list))
+            {
+                list = [];
+                result[key] = list;
+            }
+
+            if (!list.Contains(type, SymbolEqualityComparer.Default))
+            {
+                list.Add(type);
+            }
+        }
+
+        foreach (Compilation compilation in compilations)
+        {
+            Stack<INamespaceOrTypeSymbol> pending = new();
+            pending.Push(compilation.Assembly.GlobalNamespace);
+            while (pending.Count > 0)
+            {
+                foreach (ISymbol member in pending.Pop().GetMembers())
+                {
+                    if (member is not INamespaceOrTypeSymbol child)
+                    {
+                        continue;
+                    }
+
+                    pending.Push(child);
+                    if (child is not INamedTypeSymbol { IsGenericType: false } type)
+                    {
+                        continue;
+                    }
+
+                    if (type is { TypeKind: TypeKind.Class, IsAbstract: false })
+                    {
+                        for (INamedTypeSymbol? baseType = type.BaseType; baseType is not null; baseType = baseType.BaseType)
+                        {
+                            if (baseType.IsGenericType)
+                            {
+                                Add(baseType.ToDisplayString(), type);
+                            }
+                        }
+                    }
+                    else if (type.TypeKind == TypeKind.Interface)
+                    {
+                        foreach (INamedTypeSymbol contract in type.AllInterfaces.Where(item => item.IsGenericType))
+                        {
+                            Add(contract.ToDisplayString(), type);
+                        }
+                    }
+                }
+            }
+        }
+
+        return result;
     }
 
     /// <summary>Concrete classes of the solution by each closed generic interface they implement.</summary>

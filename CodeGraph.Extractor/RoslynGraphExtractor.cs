@@ -996,9 +996,29 @@ internal sealed partial class RoslynGraphExtractor
             tableIds.TryAdd(table.Name, table.MethodId);
         }
 
+        foreach ((string aliasTableId, string alias) in _efModel.Aliases())
+        {
+            tableIds.TryAdd(alias, aliasTableId);
+        }
+
         foreach (CodeNode table in existingTables)
         {
             tableIds.TryAdd(table.ClassName, table.MethodId);
+        }
+
+        // A name that differs only in singular or plural form (Group and Groups) is the same table.
+        Dictionary<string, HashSet<string>> byStem = new(StringComparer.OrdinalIgnoreCase);
+        foreach ((string key, string value) in tableIds.ToList())
+        {
+            foreach (string stem in NameStems(key))
+            {
+                if (!byStem.TryGetValue(stem, out HashSet<string>? ids))
+                {
+                    byStem[stem] = ids = new HashSet<string>(StringComparer.Ordinal);
+                }
+
+                ids.Add(value);
+            }
         }
 
         DateTime now = DateTime.UtcNow;
@@ -1007,6 +1027,16 @@ internal sealed partial class RoslynGraphExtractor
             if (tableIds.TryGetValue(name, out string? id))
             {
                 return id;
+            }
+
+            foreach (string stem in NameStems(name))
+            {
+                if (byStem.TryGetValue(stem, out HashSet<string>? candidates) && candidates.Count == 1)
+                {
+                    id = candidates.First();
+                    tableIds[name] = id;
+                    return id;
+                }
             }
 
             if (!_sqlCatalog.IsKnownTable(name))
@@ -1064,6 +1094,14 @@ internal sealed partial class RoslynGraphExtractor
                     MemberKind: "StoredProcedure"
                 )
             );
+            foreach (string called in procedure.Calls.Order(StringComparer.OrdinalIgnoreCase))
+            {
+                if (_sqlCatalog.ResolveProcedure(called) is string target)
+                {
+                    edges.Add(new CodeEdge(id, DbGraph.ProcedureId(target), "executes"));
+                }
+            }
+
             foreach (string name in procedure.Reads.Order(StringComparer.OrdinalIgnoreCase))
             {
                 if (TableId(name) is string tableId)
@@ -1082,6 +1120,35 @@ internal sealed partial class RoslynGraphExtractor
         }
 
         return (nodes, edges);
+    }
+
+    /// <summary>Gives the forms of a table name that mean the same table: the name, and its singular and plural.</summary>
+    private static IEnumerable<string> NameStems(string name)
+    {
+        string lower = name.ToLowerInvariant();
+        yield return lower;
+        if (lower.EndsWith("ies") && lower.Length > 3)
+        {
+            yield return lower[..^3] + "y";
+        }
+        else if (lower.EndsWith("es") && lower.Length > 2)
+        {
+            yield return lower[..^2];
+            yield return lower[..^1];
+        }
+        else if (lower.EndsWith('s') && lower.Length > 1)
+        {
+            yield return lower[..^1];
+        }
+        else
+        {
+            yield return lower + "s";
+            yield return lower + "es";
+            if (lower.EndsWith('y') && lower.Length > 1)
+            {
+                yield return lower[..^1] + "ies";
+            }
+        }
     }
 
     private static void AddStoredProcedureNodes(List<CodeNode> nodes, List<CodeEdge> edges)

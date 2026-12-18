@@ -8,13 +8,15 @@ namespace CodeGraph.Extractor;
 /// <param name="Line">1-based line of the CREATE statement.</param>
 /// <param name="Reads">Table names the body reads (schema removed).</param>
 /// <param name="Writes">Table names the body writes (schema removed).</param>
+/// <param name="Calls">Canonical names (schema.name) of procedures the body runs with a static EXEC.</param>
 public sealed record SqlProcedure
 (
     string Name,
     string FilePath,
     int Line,
     IReadOnlySet<string> Reads,
-    IReadOnlySet<string> Writes
+    IReadOnlySet<string> Writes,
+    IReadOnlyCollection<string> Calls
 );
 
 /// <summary>One table found in a CREATE TABLE statement.</summary>
@@ -22,7 +24,7 @@ public sealed record SqlTable(string Name, string FilePath, int Line);
 
 /// <summary>
 /// Stored procedures, tables and views found in .sql files. Best effort, regex based.
-/// Limits: dynamic SQL (EXEC of a string) is not read. Procedure calls inside procedures are not linked.
+/// Limits: dynamic SQL (EXEC of a string) is not read. Static EXEC calls to other procedures are linked.
 /// A name that is built at run time is not seen. Table names of two databases with the same name are merged.
 /// </summary>
 public sealed class SqlCatalog
@@ -53,6 +55,21 @@ public sealed class SqlCatalog
         RegexOptions.Compiled | RegexOptions.IgnoreCase
     );
 
+    private static readonly Regex CreateFunction = new
+    (
+        @"\bCREATE\s+(?:OR\s+ALTER\s+)?FUNCTION\s+(?<name>" + FullName + ")",
+        RegexOptions.Compiled | RegexOptions.IgnoreCase
+    );
+
+    /// <summary>A function used as a row source, for example FROM [dbo].[UserCipherDetails](@UserId).</summary>
+    private static readonly Regex FunctionSource = new
+    (
+        @"\b(?:FROM|JOIN|APPLY)\s+(?<name>" + FullName + @")\s*\(",
+        RegexOptions.Compiled | RegexOptions.IgnoreCase
+    );
+
+    private const string FunctionMarker = "fn:";
+
     private static readonly Regex CreateTable = new
     (
         @"\bCREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?(?<name>" + FullName + ")",
@@ -61,7 +78,7 @@ public sealed class SqlCatalog
 
     private static readonly Regex AnyCreate = new
     (
-        @"\bCREATE\s+(?:OR\s+ALTER\s+)?(?:PROC(?:EDURE)?|VIEW|FUNCTION|TRIGGER|TABLE)\b",
+        @"\bCREATE\s+(?:OR\s+ALTER\s+)?(?:PROC(?:EDURE)?|VIEW|FUNCTION|TRIGGER|TABLE(?!\s+(?:IF\s+NOT\s+EXISTS\s+)?[\[""]?[#@]))\b",
         RegexOptions.Compiled | RegexOptions.IgnoreCase
     );
 
@@ -104,6 +121,12 @@ public sealed class SqlCatalog
     private static readonly Regex CteName = new
     (
         @"(?:\bWITH|,)\s*(?<name>" + NamePart + @")\s*(?:\([^)]*\)\s*)?AS\s*\(",
+        RegexOptions.Compiled | RegexOptions.IgnoreCase
+    );
+
+    private static readonly Regex ExecCall = new
+    (
+        @"\bEXEC(?:UTE)?\s+(?:@\w+\s*=\s*)?(?<name>" + FullName + @")(?!\s*[\(\.])",
         RegexOptions.Compiled | RegexOptions.IgnoreCase
     );
 
@@ -263,6 +286,11 @@ public sealed class SqlCatalog
                 starts.Add((match.Index, "view", match.Groups["name"].Value));
             }
 
+            foreach (Match match in CreateFunction.Matches(text))
+            {
+                starts.Add((match.Index, "view", match.Groups["name"].Value));
+            }
+
             foreach (Match match in AnyCreate.Matches(text))
             {
                 if (!starts.Any(item => item.Start == match.Index))
@@ -292,7 +320,7 @@ public sealed class SqlCatalog
                 (HashSet<string> reads, HashSet<string> writes) = ReadAccess(body);
                 if (kind == "proc")
                 {
-                    parsed.Add(new ParsedProcedure(canonical, path, line, reads, writes));
+                    parsed.Add(new ParsedProcedure(canonical, path, line, reads, writes, ReadCalls(body, canonical)));
                 }
                 else
                 {
@@ -311,7 +339,7 @@ public sealed class SqlCatalog
 
             HashSet<string> reads = ExpandViews(item.Reads, views);
             HashSet<string> writes = ExpandViews(item.Writes, views);
-            catalog._procedures[item.Name] = new SqlProcedure(item.Name, item.FilePath, item.Line, reads, writes);
+            catalog._procedures[item.Name] = new SqlProcedure(item.Name, item.FilePath, item.Line, reads, writes, item.Calls);
         }
 
         return catalog;
@@ -372,6 +400,32 @@ public sealed class SqlCatalog
         return dot < 0 ? name : name[(dot + 1)..];
     }
 
+    /// <summary>Finds static EXEC calls to other procedures. Names that start with sp_, xp_ or sys. are skipped.</summary>
+    private static HashSet<string> ReadCalls(string body, string self)
+    {
+        HashSet<string> calls = new(StringComparer.OrdinalIgnoreCase);
+        foreach (Match match in ExecCall.Matches(body))
+        {
+            string? canonical = Canonical(match.Groups["name"].Value);
+            if (canonical is null || canonical.Equals(self, StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            string name = StripSchema(canonical);
+            if (name.StartsWith('@') || name.StartsWith('#') || name.StartsWith("sp_", StringComparison.OrdinalIgnoreCase)
+                || name.StartsWith("xp_", StringComparison.OrdinalIgnoreCase)
+                || canonical.StartsWith("sys.", StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            calls.Add(canonical);
+        }
+
+        return calls;
+    }
+
     private static (HashSet<string> Reads, HashSet<string> Writes) ReadAccess(string body)
     {
         HashSet<string> ctes = new(StringComparer.OrdinalIgnoreCase);
@@ -398,6 +452,15 @@ public sealed class SqlCatalog
             if (alias is not null && !NotAlias.Contains(alias))
             {
                 aliases[alias] = table;
+            }
+        }
+
+        foreach (Match match in FunctionSource.Matches(body))
+        {
+            string? function = TableName(match.Groups["name"].Value, ctes);
+            if (function is not null)
+            {
+                reads.Add(FunctionMarker + function);
             }
         }
 
@@ -437,6 +500,13 @@ public sealed class SqlCatalog
         return (reads, writes);
     }
 
+    /// <summary>True when the last part of a name is in brackets or quotes. Such a name is never a keyword.</summary>
+    private static bool IsQuoted(string raw)
+    {
+        string trimmed = raw.TrimEnd();
+        return trimmed.EndsWith(']') || trimmed.EndsWith('"');
+    }
+
     private static string? TableName(string raw, HashSet<string> ctes)
     {
         string? normalized = NormalizeName(raw);
@@ -449,7 +519,7 @@ public sealed class SqlCatalog
         if (name.StartsWith('#') || name.StartsWith('@') || ctes.Contains(name)
             || normalized.StartsWith("sys.", StringComparison.OrdinalIgnoreCase)
             || normalized.StartsWith("INFORMATION_SCHEMA.", StringComparison.OrdinalIgnoreCase)
-            || NotAlias.Contains(name))
+            || (!IsQuoted(raw) && NotAlias.Contains(name)))
         {
             return null;
         }
@@ -470,6 +540,20 @@ public sealed class SqlCatalog
 
     private static void Expand(string name, Dictionary<string, ParsedView> views, HashSet<string> result, int depth)
     {
+        if (name.StartsWith(FunctionMarker, StringComparison.Ordinal))
+        {
+            /* A function is kept only when a script defines it. Built-in functions such as OPENJSON are dropped. */
+            if (depth < 4 && views.TryGetValue(name[FunctionMarker.Length..], out ParsedView? function))
+            {
+                foreach (string inner in function.Reads)
+                {
+                    Expand(inner, views, result, depth + 1);
+                }
+            }
+
+            return;
+        }
+
         if (depth < 4 && views.TryGetValue(name, out ParsedView? view))
         {
             foreach (string inner in view.Reads)
@@ -483,7 +567,7 @@ public sealed class SqlCatalog
         result.Add(name);
     }
 
-    private sealed record ParsedProcedure(string Name, string FilePath, int Line, HashSet<string> Reads, HashSet<string> Writes);
+    private sealed record ParsedProcedure(string Name, string FilePath, int Line, HashSet<string> Reads, HashSet<string> Writes, HashSet<string> Calls);
 
     private sealed record ParsedView(string Name, HashSet<string> Reads);
 }
