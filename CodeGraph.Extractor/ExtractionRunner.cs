@@ -172,7 +172,7 @@ public static class ExtractionRunner
 
         HashSet<string> extraEdgeTypes = new(StringComparer.OrdinalIgnoreCase)
         {
-            "http", "route", "renders", "contains", "references"
+            "http", "route", "renders", "contains", "references", "reads", "writes"
         };
         if (options.EnableDbGraph)
         {

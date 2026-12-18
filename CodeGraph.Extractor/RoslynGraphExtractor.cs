@@ -51,6 +51,7 @@ internal sealed class RoslynGraphExtractor
 
     private readonly CodeGraphOptions _options = options.Value;
     private readonly ILogger<RoslynGraphExtractor> _logger = logger;
+    private EfModel _efModel = new();
 
     public async Task<ExtractionResult> ExtractAsync(CancellationToken cancellationToken)
     {
@@ -99,6 +100,23 @@ internal sealed class RoslynGraphExtractor
             .Where(name => !string.IsNullOrWhiteSpace(name))
             .Cast<string>()
             .ToHashSet(StringComparer.Ordinal);
+
+        _efModel = new EfModel();
+        foreach (Project efProject in solution.Projects)
+        {
+            try
+            {
+                Compilation? efCompilation = await efProject.GetCompilationAsync(cancellationToken);
+                if (efCompilation is not null)
+                {
+                    EfCoreLinker.CollectTables(efCompilation, _efModel, cancellationToken);
+                }
+            }
+            catch (Exception exception)
+            {
+                _logger.LogWarning(exception, "EF Core table scan failed for {Project}", efProject.Name);
+            }
+        }
 
         List<Compilation> compiledLibraries = [];
         List<Project> unresolvedProjects = [];
@@ -183,6 +201,9 @@ internal sealed class RoslynGraphExtractor
 
         AddImplementationEdges(symbolsById, edges);
         AddContainsEdges(nodes, symbolsById, edges);
+        (List<CodeNode> tableNodes, List<CodeEdge> tableEdges) = _efModel.Build();
+        nodes.AddRange(tableNodes);
+        edges.AddRange(tableEdges);
         if (_options.EnableDbGraph)
         {
             AddStoredProcedureNodes(nodes, edges);
@@ -220,6 +241,7 @@ internal sealed class RoslynGraphExtractor
         bool discoverLayers,
         RoleCensus census,
         bool enableDbGraph,
+        EfModel efModel,
         CancellationToken cancellationToken
     )
     {
@@ -310,6 +332,11 @@ internal sealed class RoslynGraphExtractor
                 {
                     edges.Add(new CodeEdge(methodId, DbGraph.ProcedureId(name), "executes"));
                 }
+            }
+
+            foreach ((string tableId, string access) in EfCoreLinker.FindAccesses(semanticModel, body, efModel, cancellationToken))
+            {
+                edges.Add(new CodeEdge(methodId, tableId, access));
             }
 
             IOperation? operation = semanticModel.GetOperation(body, cancellationToken);
@@ -893,6 +920,7 @@ internal sealed class RoslynGraphExtractor
                     discoverLayers,
                     census,
                     _options.EnableDbGraph,
+                    _efModel,
                     cancellationToken
                 );
             }
