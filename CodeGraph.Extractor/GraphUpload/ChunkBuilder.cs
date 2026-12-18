@@ -10,6 +10,8 @@ public static class ChunkBuilder
 {
     public const int ProtocolVersion = 1;
     public const int MaxChunkBytes = 2 * 1024 * 1024;
+    // Default 1 MiB: at most about 3500 rows per chunk keeps one web trigger call well under the Forge time limit (D-013).
+    public const int DefaultChunkBytes = 1024 * 1024;
     public const int MaxChunks = 500;
 
     /// <summary>Space kept for the envelope (protocol, ids and separators).</summary>

@@ -50,7 +50,7 @@ static async Task<int> RunPublishAsync(string[] args)
         OutFile = ReadArgument(args, "--out"),
         DbGraphPath = ReadArgument(args, "--db-graph"),
         MaxCommits = Math.Min(commits, 300),
-        ChunkBytes = int.TryParse(ReadArgument(args, "--chunk-bytes"), out int chunkBytes) ? chunkBytes : ChunkBuilder.MaxChunkBytes
+        ChunkBytes = int.TryParse(ReadArgument(args, "--chunk-bytes"), out int chunkBytes) ? chunkBytes : ChunkBuilder.DefaultChunkBytes
     };
     return await GraphPublisher.RunAsync(options);
 }
