@@ -121,9 +121,13 @@ SSMS shows blank plaintext name/path columns; values live in encrypted `Payload`
 ```
 CodeGraph.exe --publish --solution <sln> --product <id> --source <id>
   [--url <uploadUrl>] [--secret <s> | env CODEGRAPH_UPLOAD_SECRET]
-  [--out <file.json>] [--db-graph <json>] [--commits 300]
+  [--out <file.json>] [--db-graph <json>] [--commits 300] [--allow-partial]
 ```
 
+- `.sln` and `.slnx` solutions are read. The run prints `Loaded X of Y projects`. When more than 20 percent of the projects fail to load (for example a project that needs a newer .NET SDK), it prints the top reasons and exits with code 3. `--allow-partial` keeps the partial graph.
+- At the end it prints one quality line: routes, tables, procedures, and the executes, reads and writes edge counts.
+- Stored procedures: every `.sql` file under the solution folder is scanned for `CREATE [OR ALTER] PROCEDURE`. Reads and writes edges to Table nodes come from FROM, JOIN, INSERT, UPDATE, DELETE, MERGE and TRUNCATE (views are expanded to their tables). Dynamic SQL, procedure-to-procedure calls and temp tables are not read. Dapper `Query*` and `Execute*` calls, and `SqlCommand` with `CommandType.StoredProcedure`, give executes edges when the name is a constant, an interpolation of constants, or built from `typeof(T).Name` of a generic base class. Names that code builds at run time are counted in a log line and skipped.
+- Data access without EF `DbSet`: `IRepository<T>`, `*Repository<T>`, LinqToDB `ITable<T>` and `GetTable<T>()` make a Table node named after the entity (used only when the solution has no `DbSet` property).
 - `--out` writes one JSON file `{meta, nodes, edges, commits}`. It does not upload.
 - `--url` uploads signed chunks (at most 2 MiB each, HMAC-SHA256 in `x-codegraph-signature`). A chunk is retried 3 times on 429, 5xx and network errors (2, 4, 8 s).
 - Commits come from `git log` (at most 300). The author is the name only. Methods are the nodes that overlap a changed hunk.

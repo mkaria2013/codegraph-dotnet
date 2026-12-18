@@ -31,7 +31,6 @@ public static class LayerRules
     private static readonly Dictionary<string, string> FolderNames = new(StringComparer.OrdinalIgnoreCase)
     {
         ["Controllers"] = "Controller",
-        ["Controller"] = "Controller",
         ["Api"] = "Api",
         ["Apis"] = "Api",
         ["Endpoints"] = "Api",

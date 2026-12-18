@@ -8,12 +8,6 @@ namespace CodeGraph.Extractor;
 
 internal static class ClassicSolutionLoader
 {
-    private static readonly Regex SolutionProject = new
-    (
-        @"=\s*""(?<name>[^""]+)""\s*,\s*""(?<path>[^""]+)""",
-        RegexOptions.Compiled
-    );
-
     private static readonly string FrameworkDirectory = Path.Combine
     (
         Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86),
@@ -95,36 +89,21 @@ internal static class ClassicSolutionLoader
     private static List<ClassicProject> ParseSolution(string solutionDirectory, string solutionPath)
     {
         List<ClassicProject> projects = [];
-        foreach (string line in File.ReadLines(solutionPath))
+        foreach ((string name, string projectPath) in SolutionProjectList.Read(solutionPath))
         {
-            if (!line.StartsWith("Project(", StringComparison.Ordinal))
-            {
-                continue;
-            }
-
-            Match match = SolutionProject.Match(line);
-            if (!match.Success)
-            {
-                continue;
-            }
-
-            string projectFile = match.Groups["path"].Value;
-            if (!projectFile.EndsWith(".csproj", StringComparison.OrdinalIgnoreCase))
-            {
-                continue;
-            }
-
-            string name = match.Groups["name"].Value;
-            string projectPath = Path.GetFullPath
-            (
-                Path.Combine(solutionDirectory, projectFile.Replace('/', Path.DirectorySeparatorChar))
-            );
             if (!File.Exists(projectPath))
             {
                 continue;
             }
 
-            projects.Add(ReadProject(name, projectPath));
+            try
+            {
+                projects.Add(ReadProject(name, projectPath));
+            }
+            catch (System.Xml.XmlException)
+            {
+                /* A project file that is not valid XML is skipped. */
+            }
         }
 
         return projects;

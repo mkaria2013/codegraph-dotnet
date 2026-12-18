@@ -20,6 +20,7 @@ public sealed class EfModel
     private readonly Dictionary<string, EfTable> _sets = new(StringComparer.Ordinal);
     private readonly Dictionary<string, string> _attributeNames = new(StringComparer.Ordinal);
     private readonly Dictionary<string, string> _fluentNames = new(StringComparer.Ordinal);
+    private readonly HashSet<string> _dbSetNames = new(StringComparer.Ordinal);
 
     public bool HasTables => _sets.Count > 0;
 
@@ -28,7 +29,28 @@ public sealed class EfModel
     internal void AddSet(string propertyName, INamedTypeSymbol entity, string filePath, int line)
     {
         _sets.TryAdd(Key(entity), new EfTable(propertyName, entity, filePath, line));
+        _dbSetNames.Add(propertyName);
     }
+
+    /// <summary>
+    /// Adds a table for an entity that a repository or a LinqToDB table uses, when no DbSet gives it a table.
+    /// The table is named after the entity. A Table attribute name wins.
+    /// </summary>
+    internal void EnsureRepositoryEntity(INamedTypeSymbol entity)
+    {
+        string key = Key(entity);
+        if (_sets.ContainsKey(key))
+        {
+            return;
+        }
+
+        Location? location = entity.Locations.FirstOrDefault(item => item.IsInSource);
+        FileLinePositionSpan span = location?.GetLineSpan() ?? default;
+        _sets.TryAdd(key, new EfTable(entity.Name, entity, span.Path ?? string.Empty, span.StartLinePosition.Line + 1));
+        EfCoreLinker.AddAttributeName(this, entity);
+    }
+
+    internal bool HasDbSets => _dbSetNames.Count > 0;
 
     internal void AddAttributeName(INamedTypeSymbol entity, string name) =>
         _attributeNames.TryAdd(Key(entity), name);
@@ -113,12 +135,16 @@ public static class EfCoreLinker
     private static readonly HashSet<string> WriteNames = new(StringComparer.Ordinal)
     {
         "Add", "AddAsync", "AddRange", "AddRangeAsync", "Update", "UpdateRange", "Remove", "RemoveRange",
-        "Attach", "AttachRange", "ExecuteDelete", "ExecuteDeleteAsync", "ExecuteUpdate", "ExecuteUpdateAsync"
+        "Attach", "AttachRange", "ExecuteDelete", "ExecuteDeleteAsync", "ExecuteUpdate", "ExecuteUpdateAsync",
+        "Insert", "InsertAsync", "InsertOrReplace", "InsertOrReplaceAsync", "InsertWithIdentity", "InsertWithIdentityAsync",
+        "Delete", "DeleteAsync", "Truncate", "TruncateAsync"
     };
 
-    private static readonly string[] RepositoryWritePrefixes = ["Add", "Update", "Delete", "Remove", "SaveChanges"];
+    private static readonly string[] RepositoryWritePrefixes =
+        ["Add", "Update", "Delete", "Remove", "SaveChanges", "Insert", "BulkInsert", "BulkDelete", "BulkUpdate", "Truncate", "Merge", "Upsert"];
 
-    private static readonly string[] RepositoryReadPrefixes = ["Get", "List", "First", "Single", "Count", "Any", "Find"];
+    private static readonly string[] RepositoryReadPrefixes =
+        ["Get", "List", "First", "Single", "Count", "Any", "Find", "Load", "Select", "Query", "Exists"];
 
     /// <summary>
     /// Finds DbContext classes in one compilation and adds their DbSet entities and table names to the model.
@@ -186,23 +212,28 @@ public static class EfCoreLinker
         CancellationToken cancellationToken
     )
     {
-        if (!model.HasTables)
-        {
-            yield break;
-        }
-
         HashSet<(string, string)> seen = [];
         List<(string, string)> found = [];
+        bool dbSets = model.HasDbSets;
         foreach (SyntaxNode node in body.DescendantNodesAndSelf())
         {
             if (node is SimpleNameSyntax name
-                && semantic.GetSymbolInfo(name, cancellationToken).Symbol is IPropertySymbol property
-                && TryGetDbSetEntity(property.Type, out INamedTypeSymbol? setEntity))
+                && (dbSets || name.Identifier.Text.StartsWith("Table", StringComparison.Ordinal))
+                && semantic.GetSymbolInfo(name, cancellationToken).Symbol is IPropertySymbol property)
             {
-                SyntaxNode expression = name.Parent is MemberAccessExpressionSyntax access && access.Name == name
-                    ? access
-                    : name;
-                AddAccess(model, setEntity, ClassifyDbSetUse(expression), seen, found);
+                if (TryGetDbSetEntity(property.Type, out INamedTypeSymbol? setEntity))
+                {
+                    SyntaxNode expression = name.Parent is MemberAccessExpressionSyntax access && access.Name == name
+                        ? access
+                        : name;
+                    AddAccess(model, setEntity, ClassifyDbSetUse(expression), seen, found);
+                }
+                else if (name.Identifier.Text.StartsWith("Table", StringComparison.Ordinal)
+                    && FindGenericWithEntity(property.ContainingType, model) is { } tableRepository)
+                {
+                    model.EnsureRepositoryEntity((INamedTypeSymbol)tableRepository.TypeArguments[0]);
+                    AddAccess(model, tableRepository.TypeArguments[0], "reads", seen, found);
+                }
             }
             else if (node is InvocationExpressionSyntax invocation
                 && semantic.GetSymbolInfo(invocation, cancellationToken).Symbol is IMethodSymbol method)
@@ -223,6 +254,15 @@ public static class EfCoreLinker
                             .Select(argument => UnwrapEntity(semantic.GetTypeInfo(argument.Expression, cancellationToken).Type))
                             .FirstOrDefault(type => model.TableNameOf(type) is not null);
                     AddAccess(model, entity, "writes", seen, found);
+                }
+                else if (method.Name == "GetTable"
+                    && method.TypeArguments.Length == 1
+                    && method.TypeArguments[0] is INamedTypeSymbol tableEntity
+                    && IsSourceEntity(tableEntity)
+                    && (method.ContainingType?.ContainingNamespace?.ToDisplayString() ?? string.Empty).StartsWith("LinqToDB", StringComparison.Ordinal))
+                {
+                    model.EnsureRepositoryEntity(tableEntity);
+                    AddAccess(model, tableEntity, ClassifyTableChain(invocation), seen, found);
                 }
                 else
                 {
@@ -296,6 +336,28 @@ public static class EfCoreLinker
         }
     }
 
+    /// <summary>
+    /// A LinqToDB call chain such as GetTable&lt;T&gt;().Where(...).Delete(): a write when any call in the chain is a write call.
+    /// </summary>
+    private static string ClassifyTableChain(SyntaxNode expression)
+    {
+        SyntaxNode current = expression;
+        while (current.Parent is MemberAccessExpressionSyntax member
+            && member.Expression == current
+            && member.Parent is InvocationExpressionSyntax call
+            && call.Expression == member)
+        {
+            if (WriteNames.Contains(member.Name.Identifier.Text))
+            {
+                return "writes";
+            }
+
+            current = call;
+        }
+
+        return "reads";
+    }
+
     private static string ClassifyDbSetUse(SyntaxNode expression)
     {
         if (expression.Parent is MemberAccessExpressionSyntax member
@@ -321,25 +383,36 @@ public static class EfCoreLinker
         CancellationToken cancellationToken
     )
     {
-        ITypeSymbol? receiver = invocation.Expression is MemberAccessExpressionSyntax access
-            ? semantic.GetTypeInfo(access.Expression, cancellationToken).Type
-            : method.ReceiverType;
-        INamedTypeSymbol? generic = FindGenericWithEntity(receiver, model);
-        if (generic is null)
-        {
-            return;
-        }
-
         string name = method.Name;
         string? accessKind = RepositoryWritePrefixes.Any(prefix => name.StartsWith(prefix, StringComparison.Ordinal))
+            || WriteNames.Contains(name)
             ? "writes"
             : RepositoryReadPrefixes.Any(prefix => name.StartsWith(prefix, StringComparison.Ordinal))
                 ? "reads"
                 : null;
-        if (accessKind is not null)
+        bool anyMethod = false;
+        if (accessKind is null)
         {
-            AddAccess(model, generic.TypeArguments[0], accessKind, seen, found);
+            /* A LinqToDB table: any other call on ITable<T> (Where, Select) is a read. */
+            if (invocation.Expression is not MemberAccessExpressionSyntax)
+            {
+                return;
+            }
+
+            anyMethod = true;
         }
+
+        ITypeSymbol? receiver = invocation.Expression is MemberAccessExpressionSyntax access
+            ? semantic.GetTypeInfo(access.Expression, cancellationToken).Type
+            : method.ReceiverType;
+        INamedTypeSymbol? generic = FindGenericWithEntity(receiver, model);
+        if (generic is null || (anyMethod && generic.Name != "ITable"))
+        {
+            return;
+        }
+
+        model.EnsureRepositoryEntity((INamedTypeSymbol)generic.TypeArguments[0]);
+        AddAccess(model, generic.TypeArguments[0], accessKind ?? "reads", seen, found);
     }
 
     /// <summary>
@@ -367,8 +440,21 @@ public static class EfCoreLinker
     private static bool IsEntityGeneric(INamedTypeSymbol type, EfModel model) =>
         type.TypeArguments.Length == 1
         && type.TypeArguments[0] is INamedTypeSymbol argument
-        && model.TableNameOf(argument) is not null
-        && !IsFrameworkNamespace(type.ContainingNamespace);
+        && !IsFrameworkNamespace(type.ContainingNamespace)
+        && (model.TableNameOf(argument) is not null
+            || (!model.HasDbSets && IsRepositoryName(type.Name) && IsSourceEntity(argument)));
+
+    /// <summary>
+    /// A repository type of a data layer without DbSet (used only when the solution has no DbSet property at all): IRepository&lt;T&gt;, EntityRepository&lt;T&gt;, or a LinqToDB ITable&lt;T&gt;.
+    /// </summary>
+    private static bool IsRepositoryName(string name) =>
+        name.EndsWith("Repository", StringComparison.Ordinal) || name == "ITable";
+
+    /// <summary>An entity class that the solution defines. Framework types and type parameters do not count.</summary>
+    private static bool IsSourceEntity(INamedTypeSymbol type) =>
+        type.TypeKind == TypeKind.Class
+        && !type.IsGenericType
+        && type.Locations.Any(location => location.IsInSource);
 
     private static bool IsFrameworkNamespace(INamespaceSymbol? ns)
     {
@@ -423,14 +509,19 @@ public static class EfCoreLinker
         return false;
     }
 
-    private static void AddAttributeName(EfModel model, INamedTypeSymbol entity)
+    internal static void AddAttributeName(EfModel model, INamedTypeSymbol entity)
     {
         foreach (AttributeData attribute in entity.GetAttributes())
         {
-            if (attribute.AttributeClass?.Name == "TableAttribute"
-                && attribute.ConstructorArguments.Length > 0
-                && attribute.ConstructorArguments[0].Value is string name
-                && !string.IsNullOrWhiteSpace(name))
+            if (attribute.AttributeClass?.Name != "TableAttribute")
+            {
+                continue;
+            }
+
+            string? name = attribute.ConstructorArguments.Length > 0
+                ? attribute.ConstructorArguments[0].Value as string
+                : attribute.NamedArguments.FirstOrDefault(pair => pair.Key == "Name").Value.Value as string;
+            if (!string.IsNullOrWhiteSpace(name))
             {
                 model.AddAttributeName(entity, name);
                 return;

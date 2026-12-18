@@ -97,7 +97,7 @@ public static class ExtractionRunner
         ExtractionResult extraction = await extractor.ExtractAsync(CancellationToken.None);
         MergedGraph merged = GraphMerger.Merge(options, extraction, logger);
         bool dbImported = merged.DbImported;
-        extraction = new ExtractionResult(merged.Nodes, merged.Edges, extraction.Failures, extraction.WebHints);
+        extraction = new ExtractionResult(merged.Nodes, merged.Edges, extraction.Failures, extraction.WebHints, extraction.Load);
         IReadOnlyDictionary<string, CodeNode> existing;
         bool legacyMigration = false;
         try

@@ -28,8 +28,11 @@ internal sealed record ExtractionResult
     IReadOnlyList<CodeNode> Nodes,
     IReadOnlyList<CodeEdge> Edges,
     IReadOnlyList<string> Failures,
-    IReadOnlyList<WebLinkHint> WebHints
+    IReadOnlyList<WebLinkHint> WebHints,
+    ProjectLoadSummary? Load = null
 );
+
+internal sealed record PendingProcedureCall(string MethodId, ProcedureCall Call);
 
 internal sealed class RoslynGraphExtractor
 (
@@ -52,6 +55,9 @@ internal sealed class RoslynGraphExtractor
     private readonly CodeGraphOptions _options = options.Value;
     private readonly ILogger<RoslynGraphExtractor> _logger = logger;
     private EfModel _efModel = new();
+    private SqlCatalog _sqlCatalog = SqlCatalog.Empty;
+    private ProcedureCallContext _procContext = new();
+    private List<PendingProcedureCall> _pendingCalls = [];
 
     public async Task<ExtractionResult> ExtractAsync(CancellationToken cancellationToken)
     {
@@ -63,11 +69,32 @@ internal sealed class RoslynGraphExtractor
         RoleCensus census = new();
         const bool discoverLayers = true;
 
+        IReadOnlyList<(string Name, string Path)> listedProjects = [];
+        try
+        {
+            listedProjects = SolutionProjectList.Read(_options.SolutionPath);
+        }
+        catch (Exception exception) when (exception is IOException or System.Xml.XmlException)
+        {
+            _logger.LogWarning(exception, "Could not read the project list of {SolutionPath}", _options.SolutionPath);
+        }
+
+        Dictionary<string, string> reasonByProject = new(StringComparer.OrdinalIgnoreCase);
         using MSBuildWorkspace workspace = MSBuildWorkspace.Create();
         workspace.WorkspaceFailed += (_, args) =>
         {
             string message = $"{args.Diagnostic.Kind}: {args.Diagnostic.Message}";
             _logger.LogWarning("MSBuild workspace diagnostic: {Message}", message);
+            if (args.Diagnostic.Kind == WorkspaceDiagnosticKind.Failure)
+            {
+                Match project = Regex.Match(args.Diagnostic.Message, @"'(?<path>[^']+\.csproj)'", RegexOptions.IgnoreCase);
+                string? reason = ProjectLoadSummary.Classify(args.Diagnostic.Message);
+                if (project.Success && reason is not null)
+                {
+                    reasonByProject.TryAdd(Path.GetFullPath(project.Groups["path"].Value), reason);
+                }
+            }
+
             if (args.Diagnostic.Kind == WorkspaceDiagnosticKind.Failure && !discoverLayers)
             {
                 failures.Add(message);
@@ -78,13 +105,42 @@ internal sealed class RoslynGraphExtractor
         Solution solution;
         try
         {
-            solution = await workspace.OpenSolutionAsync
-            (
-                _options.SolutionPath,
-                cancellationToken: cancellationToken
-            );
+            if (SolutionProjectList.IsSlnx(_options.SolutionPath))
+            {
+                foreach ((string name, string path) in listedProjects.Where(item => File.Exists(item.Path)))
+                {
+                    if (workspace.CurrentSolution.Projects.Any(item => string.Equals(item.FilePath, path, StringComparison.OrdinalIgnoreCase)))
+                    {
+                        continue;
+                    }
+
+                    try
+                    {
+                        await workspace.OpenProjectAsync(path, cancellationToken: cancellationToken);
+                    }
+                    catch (Exception exception) when (exception is not OperationCanceledException)
+                    {
+                        reasonByProject.TryAdd(path, ProjectLoadSummary.Classify(exception.Message) ?? "project did not load");
+                        _logger.LogWarning("Project {Name} did not load: {Message}", name, exception.Message);
+                    }
+                }
+
+                solution = workspace.CurrentSolution;
+                if (!solution.Projects.Any())
+                {
+                    throw new InvalidOperationException("No project of the .slnx file loaded.");
+                }
+            }
+            else
+            {
+                solution = await workspace.OpenSolutionAsync
+                (
+                    _options.SolutionPath,
+                    cancellationToken: cancellationToken
+                );
+            }
         }
-        catch (Exception exception) when (discoverLayers)
+        catch (Exception exception) when (discoverLayers && exception is not OperationCanceledException)
         {
             _logger.LogWarning
             (
@@ -95,6 +151,29 @@ internal sealed class RoslynGraphExtractor
             classicWorkspace = new AdhocWorkspace();
             solution = ClassicSolutionLoader.Load(classicWorkspace, _options.SolutionPath);
         }
+
+        ProjectLoadSummary loadSummary = ProjectLoadSummary.Build
+        (
+            listedProjects.Select(item => item.Path).ToList(),
+            solution.Projects.Where(project => project.Documents.Any()).Select(project => project.FilePath),
+            reasonByProject
+        );
+        _logger.LogInformation("{Line}.", loadSummary.Line);
+        if (loadSummary.Failed > 0)
+        {
+            _logger.LogWarning("{Failed} projects did not load. Top reasons: {Reasons}", loadSummary.Failed, loadSummary.TopReasons());
+        }
+
+        _sqlCatalog = SqlCatalog.Scan(Path.GetDirectoryName(Path.GetFullPath(_options.SolutionPath)) ?? string.Empty);
+        _procContext = new ProcedureCallContext();
+        _pendingCalls = [];
+        _logger.LogInformation
+        (
+            "SQL scripts: {Files} files, {Procedures} procedures, {Tables} tables.",
+            _sqlCatalog.FileCount,
+            _sqlCatalog.Procedures.Count,
+            _sqlCatalog.Tables.Count
+        );
         HashSet<string> solutionAssemblies = solution.Projects
             .Select(project => project.AssemblyName)
             .Where(name => !string.IsNullOrWhiteSpace(name))
@@ -204,9 +283,19 @@ internal sealed class RoslynGraphExtractor
         (List<CodeNode> tableNodes, List<CodeEdge> tableEdges) = _efModel.Build();
         nodes.AddRange(tableNodes);
         edges.AddRange(tableEdges);
-        if (_options.EnableDbGraph)
+        ExpandPendingProcedureCalls(compiledLibraries, edges);
+        (List<CodeNode> sqlNodes, List<CodeEdge> sqlEdges) = AddSqlProcedureGraph(tableNodes);
+        nodes.AddRange(sqlNodes);
+        edges.AddRange(sqlEdges);
+        AddStoredProcedureNodes(nodes, edges);
+        if (_procContext.Unresolved > 0)
         {
-            AddStoredProcedureNodes(nodes, edges);
+            _logger.LogInformation
+            (
+                "{Count} procedure-name expressions could not be resolved and were skipped. Examples: {Examples}",
+                _procContext.Unresolved,
+                string.Join(" | ", _procContext.UnresolvedExamples)
+            );
         }
 
         HashSet<string> nodeIds = nodes
@@ -224,7 +313,8 @@ internal sealed class RoslynGraphExtractor
                 .Distinct()
                 .ToList(),
             failures,
-            webHints
+            webHints,
+            loadSummary
         );
     }
 
@@ -242,6 +332,9 @@ internal sealed class RoslynGraphExtractor
         RoleCensus census,
         bool enableDbGraph,
         EfModel efModel,
+        SqlCatalog sqlCatalog,
+        ProcedureCallContext procContext,
+        List<PendingProcedureCall> pendingCalls,
         CancellationToken cancellationToken
     )
     {
@@ -331,6 +424,18 @@ internal sealed class RoslynGraphExtractor
                     .Distinct(StringComparer.OrdinalIgnoreCase))
                 {
                     edges.Add(new CodeEdge(methodId, DbGraph.ProcedureId(name), "executes"));
+                }
+            }
+
+            foreach (ProcedureCall call in ProcedureCallFinder.Read(semanticModel, body, procContext, cancellationToken))
+            {
+                if (call.Name.Contains(ProcedureCallContext.MarkerChar))
+                {
+                    pendingCalls.Add(new PendingProcedureCall(methodId, call));
+                }
+                else if (ProcedureEdgeTarget(call, sqlCatalog) is string procedureId)
+                {
+                    edges.Add(new CodeEdge(methodId, procedureId, "executes"));
                 }
             }
 
@@ -811,6 +916,151 @@ internal sealed class RoslynGraphExtractor
         return $"sha256:{Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(fullId)))}";
     }
 
+    private static string? ProcedureEdgeTarget(ProcedureCall call, SqlCatalog catalog)
+    {
+        string? canonical = catalog.ResolveProcedure(call.Name);
+        if (canonical is not null)
+        {
+            return DbGraph.ProcedureId(canonical);
+        }
+
+        if (!call.Strong)
+        {
+            return null;
+        }
+
+        string? normalized = SqlCatalog.NormalizeName(call.Name);
+        return normalized is null ? null : DbGraph.ProcedureId(normalized);
+    }
+
+    /// <summary>
+    /// Fills the generic type arguments of names that were built in a generic base class, then adds the executes edges.
+    /// A name that is filled this way counts only when a .sql file defines it.
+    /// </summary>
+    private void ExpandPendingProcedureCalls(IReadOnlyList<Compilation> compilations, List<CodeEdge> edges)
+    {
+        foreach (PendingProcedureCall pending in _pendingCalls)
+        {
+            foreach (string name in ProcedureCallFinder.Expand(pending.Call.Name, _procContext, compilations))
+            {
+                if (ProcedureEdgeTarget(new ProcedureCall(name, false), _sqlCatalog) is string target)
+                {
+                    edges.Add(new CodeEdge(pending.MethodId, target, "executes"));
+                }
+            }
+        }
+
+        _pendingCalls = [];
+    }
+
+    /// <summary>
+    /// Makes one Procedure node for every procedure in the .sql files, and reads and writes edges to Table nodes.
+    /// A table name matches an existing Table node by table name or by entity name. Otherwise a Table node is made when
+    /// a script has CREATE TABLE for it.
+    /// </summary>
+    private (List<CodeNode> Nodes, List<CodeEdge> Edges) AddSqlProcedureGraph(IReadOnlyList<CodeNode> existingTables)
+    {
+        List<CodeNode> nodes = [];
+        List<CodeEdge> edges = [];
+        if (!_sqlCatalog.HasProcedures)
+        {
+            return (nodes, edges);
+        }
+
+        Dictionary<string, string> tableIds = new(StringComparer.OrdinalIgnoreCase);
+        foreach (CodeNode table in existingTables)
+        {
+            tableIds.TryAdd(table.Name, table.MethodId);
+        }
+
+        foreach (CodeNode table in existingTables)
+        {
+            tableIds.TryAdd(table.ClassName, table.MethodId);
+        }
+
+        DateTime now = DateTime.UtcNow;
+        string? TableId(string name)
+        {
+            if (tableIds.TryGetValue(name, out string? id))
+            {
+                return id;
+            }
+
+            if (!_sqlCatalog.IsKnownTable(name))
+            {
+                return null;
+            }
+
+            SqlTable? definition = _sqlCatalog.FindTable(name);
+            id = EfModel.TableId(name);
+            tableIds[name] = id;
+            nodes.Add
+            (
+                new CodeNode
+                (
+                    MethodId: id,
+                    Name: name,
+                    ClassName: name,
+                    Namespace: string.Empty,
+                    Layer: "Table",
+                    FilePath: Truncate(definition?.FilePath ?? string.Empty, 500),
+                    LineStart: definition?.Line,
+                    LineEnd: definition?.Line,
+                    Summary: $"Table {name} (from SQL script)",
+                    BodyHash: Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(id))),
+                    LastSeen: now,
+                    Active: true,
+                    MemberKind: "Table"
+                )
+            );
+            return id;
+        }
+
+        foreach (SqlProcedure procedure in _sqlCatalog.Procedures.OrderBy(item => item.Name, StringComparer.OrdinalIgnoreCase))
+        {
+            string id = DbGraph.ProcedureId(procedure.Name);
+            string summary = $"Stored procedure {procedure.Name}"
+                + (procedure.Reads.Count > 0 ? $"; reads {string.Join(", ", procedure.Reads.Order(StringComparer.OrdinalIgnoreCase).Take(8))}" : string.Empty)
+                + (procedure.Writes.Count > 0 ? $"; writes {string.Join(", ", procedure.Writes.Order(StringComparer.OrdinalIgnoreCase).Take(8))}" : string.Empty);
+            nodes.Add
+            (
+                new CodeNode
+                (
+                    MethodId: id,
+                    Name: procedure.Name,
+                    ClassName: "StoredProcedure",
+                    Namespace: "db",
+                    Layer: "StoredProcedure",
+                    FilePath: Truncate(procedure.FilePath, 500),
+                    LineStart: procedure.Line,
+                    LineEnd: procedure.Line,
+                    Summary: Truncate(summary, 500),
+                    BodyHash: Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(summary))),
+                    LastSeen: now,
+                    Active: true,
+                    MemberKind: "StoredProcedure"
+                )
+            );
+            foreach (string name in procedure.Reads.Order(StringComparer.OrdinalIgnoreCase))
+            {
+                if (TableId(name) is string tableId)
+                {
+                    edges.Add(new CodeEdge(id, tableId, "reads"));
+                }
+            }
+
+            foreach (string name in procedure.Writes.Order(StringComparer.OrdinalIgnoreCase))
+            {
+                if (TableId(name) is string tableId)
+                {
+                    edges.Add(new CodeEdge(id, tableId, "writes"));
+                }
+            }
+        }
+
+        return (nodes, edges);
+    }
+
     private static void AddStoredProcedureNodes(List<CodeNode> nodes, List<CodeEdge> edges)
     {
         HashSet<string> have = nodes.Select(node => node.MethodId).ToHashSet(StringComparer.Ordinal);
@@ -921,6 +1171,9 @@ internal sealed class RoslynGraphExtractor
                     census,
                     _options.EnableDbGraph,
                     _efModel,
+                    _sqlCatalog,
+                    _procContext,
+                    _pendingCalls,
                     cancellationToken
                 );
             }

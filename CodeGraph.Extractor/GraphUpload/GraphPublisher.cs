@@ -28,8 +28,23 @@ public sealed class PublishOptions
 
     public int MaxCommits { get; set; } = 300;
 
+    /// <summary>Keep going when more than 20 percent of the projects did not load. The default stops with exit code 3.</summary>
+    public bool AllowPartial { get; set; }
+
     /// <summary>Chunk size limit in bytes. The default and the maximum are 2 MiB. Smaller values are for tests.</summary>
     public int ChunkBytes { get; set; } = ChunkBuilder.MaxChunkBytes;
+}
+
+/// <summary>
+/// The extraction stopped because too many projects did not load.
+/// </summary>
+public sealed class PartialLoadException(ProjectLoadSummary summary) : Exception
+{
+    public ProjectLoadSummary Summary { get; } = summary;
+
+    public override string Message =>
+        $"{summary.Line}. {summary.Failed} projects ({summary.FailureShare:P0}) did not load. Top reasons: {summary.TopReasons()}. "
+        + "Fix the cause, or use --allow-partial to keep the partial graph.";
 }
 
 /// <summary>
@@ -86,7 +101,17 @@ public static class GraphPublisher
 
         try
         {
-            PublishGraph graph = await BuildGraphAsync(options, publish, solutionDirectory, loggers, logger);
+            PublishGraph graph;
+            try
+            {
+                graph = await BuildGraphAsync(options, publish, solutionDirectory, loggers, logger);
+            }
+            catch (PartialLoadException exception)
+            {
+                Console.Error.WriteLine(exception.Message);
+                return 3;
+            }
+
             logger.LogInformation
             (
                 "Graph ready: {Nodes} nodes, {Edges} edges, {Commits} commits in {Seconds:0.0} s.",
@@ -95,6 +120,8 @@ public static class GraphPublisher
                 graph.Commits.Count,
                 clock.Elapsed.TotalSeconds
             );
+
+            logger.LogInformation("{Summary}", QualitySummary(graph));
 
             if (!string.IsNullOrWhiteSpace(publish.OutFile))
             {
@@ -129,6 +156,18 @@ public static class GraphPublisher
     }
 
     /// <summary>
+    /// One line with the numbers a reader checks first: routes, tables, procedures and database edges.
+    /// </summary>
+    public static string QualitySummary(PublishGraph graph)
+    {
+        int routes = graph.Nodes.Count(node => !string.IsNullOrEmpty(node.Route));
+        int tables = graph.Nodes.Count(node => node.Layer == "Table");
+        int procedures = graph.Nodes.Count(node => node.Kind == "Procedure");
+        int Edges(string type) => graph.Edges.Count(edge => edge.Type == type);
+        return $"Quality: {routes} routes, {tables} tables, {procedures} procedures, {Edges("executes")} executes edges, {Edges("reads")} reads edges, {Edges("writes")} writes edges.";
+    }
+
+    /// <summary>
     /// Runs the extraction and the merge, then maps the result to the contract shapes. It opens no SQL connection.
     /// </summary>
     public static async Task<PublishGraph> BuildGraphAsync
@@ -155,6 +194,11 @@ public static class GraphPublisher
             {
                 logger.LogWarning("{Failure}", failure);
             }
+        }
+
+        if (extraction.Load is { TooManyFailures: true } load && !publish.AllowPartial)
+        {
+            throw new PartialLoadException(load);
         }
 
         MergedGraph merged = GraphMerger.Merge(options, extraction, logger);

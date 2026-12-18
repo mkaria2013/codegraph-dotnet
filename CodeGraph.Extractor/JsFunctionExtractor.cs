@@ -84,19 +84,51 @@ internal static class JsFunctionExtractor
         );
     }
 
+    private static readonly string[] VendorFolders =
+    [
+        "node_modules", "bower_components", "vendor", "vendors", "third-party", "third_party", "thirdparty", "external", "plugins-lib"
+    ];
+
+    private const long MaxScriptBytes = 200 * 1024;
+
+    /// <summary>
+    /// True for a script of the product itself. False for vendor code: a folder that starts with "lib" (lib, lib_npm, libs),
+    /// node_modules and other vendor folders, minified files, and files over 200 KB.
+    /// </summary>
     internal static bool IsFirstPartyScript(string path)
     {
         string normalized = path.Replace('\\', '/');
-        if (normalized.Contains("/lib/", StringComparison.OrdinalIgnoreCase)
-            || normalized.Contains("/node_modules/", StringComparison.OrdinalIgnoreCase))
+        int root = normalized.LastIndexOf("/wwwroot/", StringComparison.OrdinalIgnoreCase);
+        string[] folders = (root >= 0 ? normalized[(root + "/wwwroot/".Length)..] : normalized)
+            .Split('/', StringSplitOptions.RemoveEmptyEntries);
+        for (int index = 0; index < folders.Length - 1; index++)
+        {
+            string folder = folders[index];
+            if (VendorFolders.Contains(folder, StringComparer.OrdinalIgnoreCase)
+                || (root >= 0 || index > 0) && folder.StartsWith("lib", StringComparison.OrdinalIgnoreCase)
+                    && (folder.Length == 3 || folder[3] is '_' or '-' or 's' or 'S' or 'r' or 'R'))
+            {
+                return false;
+            }
+        }
+
+        if (normalized.EndsWith(".min.js", StringComparison.OrdinalIgnoreCase)
+            || normalized.EndsWith(".bundle.js", StringComparison.OrdinalIgnoreCase))
         {
             return false;
         }
 
-        if (normalized.EndsWith(".min.js", StringComparison.OrdinalIgnoreCase))
+        try
         {
-            string source = normalized[..^".min.js".Length] + ".js";
-            return !File.Exists(source.Replace('/', Path.DirectorySeparatorChar));
+            FileInfo info = new(path);
+            if (info.Exists && info.Length > MaxScriptBytes)
+            {
+                return false;
+            }
+        }
+        catch (IOException)
+        {
+            /* A file that cannot be measured is kept. */
         }
 
         return true;

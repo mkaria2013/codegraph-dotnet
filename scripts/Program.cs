@@ -49,6 +49,7 @@ static async Task<int> RunPublishAsync(string[] args)
         Secret = ReadArgument(args, "--secret") ?? Environment.GetEnvironmentVariable("CODEGRAPH_UPLOAD_SECRET"),
         OutFile = ReadArgument(args, "--out"),
         DbGraphPath = ReadArgument(args, "--db-graph"),
+        AllowPartial = args.Contains("--allow-partial", StringComparer.OrdinalIgnoreCase),
         MaxCommits = Math.Min(commits, 300),
         ChunkBytes = int.TryParse(ReadArgument(args, "--chunk-bytes"), out int chunkBytes) ? chunkBytes : ChunkBuilder.DefaultChunkBytes
     };
