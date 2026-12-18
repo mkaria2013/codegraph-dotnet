@@ -74,6 +74,48 @@ public class PublishTests
         Assert.Equal((6000, 5999, 1), (nodes, edges, commits));
     }
 
+    [Theory]
+    [InlineData(2 * 1024 * 1024)]
+    [InlineData(512 * 1024)]
+    [InlineData(256 * 1024)]
+    public void Graph_of_80000_nodes_is_split_in_chunks_within_the_limit(int limit)
+    {
+        const int nodeCount = 80000;
+        List<GraphNodeDto> nodes = Enumerable.Range(0, nodeCount)
+            .Select(i => new GraphNodeDto(
+                $"Acme.Shop.Web.Area{i % 40}.Services.Area{i % 40}Service{i / 8}.Handle{i % 8}Async(System.Threading.CancellationToken,Acme.Shop.Core.Entities.Item{i % 97}Spec)",
+                $"Handle{i % 8}Async", $"Acme.Shop.Web.Area{i % 40}.Services.Area{i % 40}Service{i / 8}", $"Acme.Shop.Web.Area{i % 40}.Services",
+                "Service", "Method", $"src/Area{i % 40}/Services/Area{i % 40}Service{i / 8}.cs", 10 + i % 90, 20 + i % 90,
+                i % 5 == 0 ? $"/Area{i % 40}/Service{i / 8}" : null, null, i % 3 == 0 ? $"Handles step {i % 8} of the flow for item {i}." : null,
+                "0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF"))
+            .ToList();
+        List<GraphEdgeDto> edges = Enumerable.Range(0, nodeCount * 6 / 5)
+            .Select(i => new GraphEdgeDto(nodes[i % nodeCount].Id, nodes[(i * 7 + 1) % nodeCount].Id, "calls"))
+            .ToList();
+        List<GraphCommitDto> commits = Enumerable.Range(0, 300)
+            .Select(i => new GraphCommitDto($"{i:x40}", "Ann", "2026-01-01T00:00:00+00:00", $"SHOP-{i}: change", [$"SHOP-{i}"], [nodes[i].File], [nodes[i].Id, nodes[i + 1].Id]))
+            .ToList();
+        PublishGraph graph = new(
+            new GraphMetaDto("shop", "shop-web", "Shop.sln", "main", "2026-01-01T00:00:00Z", "CodeGraph 1.0.0", new GraphCountsDto(nodeCount, edges.Count, commits.Count)),
+            nodes, edges, commits);
+
+        IReadOnlyList<byte[]> bodies = ChunkBuilder.Build(graph, "id-80k", limit);
+
+        Assert.InRange(bodies.Count, 1, ChunkBuilder.MaxChunks);
+        Assert.All(bodies, body => Assert.True(body.Length <= limit));
+        int n = 0, e = 0, c = 0;
+        foreach (byte[] body in bodies)
+        {
+            using JsonDocument document = JsonDocument.Parse(body);
+            JsonElement root = document.RootElement;
+            n += root.TryGetProperty("nodes", out JsonElement nodeArray) ? nodeArray.GetArrayLength() : 0;
+            e += root.TryGetProperty("edges", out JsonElement edgeArray) ? edgeArray.GetArrayLength() : 0;
+            c += root.TryGetProperty("commits", out JsonElement commitArray) ? commitArray.GetArrayLength() : 0;
+        }
+
+        Assert.Equal((nodeCount, edges.Count, 300), (n, e, c));
+    }
+
     [Fact]
     public void Default_limit_is_two_MiB_and_a_small_graph_is_one_chunk()
     {
