@@ -48,4 +48,4 @@ Compress-Archive -Path (Join-Path $outDir "*") -DestinationPath $zipPath -Force
 $exe = Get-Item (Join-Path $outDir "CodeGraph.exe")
 Write-Host "OK: $($exe.FullName) ($([math]::Round($exe.Length/1MB,1)) MB)"
 Write-Host "OK: $zipPath ($([math]::Round((Get-Item $zipPath).Length/1MB,1)) MB)"
-Write-Host "Share the zip. Recipient: unzip, run setup prompt from README-codegraph.md, reload Cursor MCP."
+Write-Host "Share the zip. Recipient: unzip, run setup prompt from README.md, reload Cursor MCP."
